@@ -17,6 +17,7 @@ from lab_calib_ab.metro_ab_ledger.contracts import (
     LedgerExportReceipt,
     LedgerRecord,
     LedgerSummary,
+    ReleaseReconciliationReport,
     compute_chain_digest,
 )
 
@@ -246,4 +247,49 @@ class MetrologyAbLedger:
             chain_intact=audit.intact,
             bytes_written=len(encoded),
             head_digest=audit.head_digest,
+        )
+
+    def reconcile_release_basis(
+        self,
+        withdrawn_credential_ids: set[str] | None = None,
+        invalid_release_ids: set[str] | None = None,
+    ) -> ReleaseReconciliationReport:
+        """Cross-check ledger release entries against an adjudication verdict.
+
+        Every ``RELEASE`` entry carries ``release_id`` and ``credential_ids`` in its
+        payload; entries whose entire basis was withdrawn (i.e. flagged invalid by
+        the adjudicator) are reported as orphaned so the ledger can be reconciled.
+        """
+        withdrawn = set(withdrawn_credential_ids or ())
+        known_invalid = set(invalid_release_ids or ())
+        records = self.fetch_records(limit=100_000, offset=0)
+        total = 0
+        intact = 0
+        orphaned_release_ids: list[str] = []
+        orphaned_order_ids: list[str] = []
+        for rec in records:
+            if rec.event_type != "RELEASE":
+                continue
+            total += 1
+            try:
+                payload = json.loads(rec.payload_json)
+            except json.JSONDecodeError:
+                payload = {}
+            release_id = str(payload.get("release_id", "")).strip()
+            cited = payload.get("credential_ids") or ()
+            surviving = [cid for cid in cited if str(cid) not in withdrawn]
+            orphaned = release_id in known_invalid or not surviving
+            if orphaned:
+                if release_id:
+                    orphaned_release_ids.append(release_id)
+                orphaned_order_ids.append(rec.order_id)
+            else:
+                intact += 1
+        audit = self.verify_chain()
+        return ReleaseReconciliationReport(
+            total_release_entries=total,
+            intact_entries=intact,
+            orphaned_release_ids=tuple(orphaned_release_ids),
+            orphaned_order_ids=tuple(orphaned_order_ids),
+            chain_intact=audit.intact,
         )

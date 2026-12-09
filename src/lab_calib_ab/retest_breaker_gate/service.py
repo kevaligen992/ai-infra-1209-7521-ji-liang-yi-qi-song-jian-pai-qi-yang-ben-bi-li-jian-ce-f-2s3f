@@ -48,6 +48,58 @@ def compute_helmholtz_free_energy(logits: Sequence[float], temperature: float = 
     return -float(temperature) * lse
 
 
+class RetestBatchAggregator:
+    """Order-/partition-invariant retest-rate aggregation for chunked batch evaluation.
+
+    Consumption only needs integer ``failed`` / ``total`` counters, so splitting a
+    batch into any number of chunks (in any order) yields exactly the same
+    ``observed_retest_rate``.  This lets callers stream millions of records in
+    bounded memory and still reach the whole-batch breaker verdict.
+    """
+
+    __slots__ = ("_exp_code", "_failed", "_total")
+
+    def __init__(self, exp_code: str) -> None:
+        self._exp_code = str(exp_code)
+        self._failed = 0
+        self._total = 0
+
+    @property
+    def exp_code(self) -> str:
+        return self._exp_code
+
+    @property
+    def total(self) -> int:
+        return self._total
+
+    @property
+    def failed(self) -> int:
+        return self._failed
+
+    def add_sample(self, failed: int, total: int = 1) -> "RetestBatchAggregator":
+        failed = int(failed)
+        total = int(total)
+        if total < 0 or failed < 0 or failed > total:
+            raise ValueError("failed must satisfy 0 <= failed <= total")
+        self._failed += failed
+        self._total += total
+        return self
+
+    def merge(self, other: "RetestBatchAggregator") -> "RetestBatchAggregator":
+        if other.exp_code != self._exp_code:
+            raise ValueError("cannot merge aggregators for different exp_code")
+        self._failed += other._failed
+        self._total += other._total
+        return self
+
+    def observed_rate(self) -> float:
+        if self._total <= 0:
+            raise ValueError("cannot compute retest rate with zero samples")
+        # Integer ratio -> a single deterministic rounding, identical no matter
+        # how samples were chunked.
+        return self._failed / self._total
+
+
 class RetestBreakerGate:
     """Automatic circuit breaker guarding retest-failure rate and OOD instrument requests."""
 

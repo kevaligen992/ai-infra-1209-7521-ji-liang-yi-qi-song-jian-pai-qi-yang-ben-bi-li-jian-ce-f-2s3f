@@ -59,6 +59,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to cohort evaluation JSON file",
     )
     eval_cmd.add_argument("--probe-samples", type=int, default=300, help="Synthetic routing probe sample count")
+
+    batch_cmd = subparsers.add_parser(
+        "batch-eval",
+        help="Partition-invariant, memory-bounded batch evaluation over chunked JSONL cohorts",
+    )
+    batch_cmd.add_argument("--cohort-name", default="BATCH_STREAM")
+    batch_cmd.add_argument("--treatment-jsonl", required=True, help="Path to treatment observation JSONL")
+    batch_cmd.add_argument("--control-jsonl", required=True, help="Path to control observation JSONL")
+    batch_cmd.add_argument("--chunk-size", type=int, default=1000, help="Records per streamed chunk")
+
+    adjudicate_cmd = subparsers.add_parser(
+        "adjudicate",
+        help="Adjudicate release validity after retest-credential withdrawal",
+    )
+    adjudicate_cmd.add_argument("--scenario-file", default=None, help="JSON with releases/credentials/withdrawn_ids")
+    adjudicate_cmd.add_argument("--no-ledger", action="store_true", help="Skip persisting releases to the ledger")
     return parser
 
 
@@ -118,6 +134,53 @@ def _run_eval(pipeline: CalibrationPipeline, args: argparse.Namespace) -> dict[s
     }
 
 
+def _iter_observation_chunks(path: Path, chunk_size: int):
+    """Yield bounded chunks of CohortObservation from a JSONL feed (constant memory)."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    buffer: list[CohortObservation] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            text = line.strip()
+            if not text:
+                continue
+            payload = json.loads(text)
+            buffer.append(CohortObservation.from_payload(payload))
+            if len(buffer) >= chunk_size:
+                yield buffer
+                buffer = []
+    if buffer:
+        yield buffer
+
+
+def _run_batch_eval(pipeline: CalibrationPipeline, args: argparse.Namespace) -> dict[str, Any]:
+    t_path = Path(args.treatment_jsonl)
+    c_path = Path(args.control_jsonl)
+    for path in (t_path, c_path):
+        if not path.is_file():
+            raise FileNotFoundError(f"jsonl feed not found: {path}")
+    return pipeline.evaluate_batches(
+        cohort_name=args.cohort_name,
+        treatment_chunks=_iter_observation_chunks(t_path, args.chunk_size),
+        control_chunks=_iter_observation_chunks(c_path, args.chunk_size),
+    )
+
+
+def _run_adjudicate(pipeline: CalibrationPipeline, args: argparse.Namespace) -> dict[str, Any]:
+    if not args.scenario_file:
+        raise FileNotFoundError("--scenario-file is required for adjudicate")
+    scenario_path = Path(args.scenario_file)
+    if not scenario_path.is_file():
+        raise FileNotFoundError(f"scenario file not found: {scenario_path}")
+    raw = json.loads(scenario_path.read_text(encoding="utf-8"))
+    return pipeline.adjudicate_releases(
+        releases=list(raw.get("releases") or []),
+        credentials=list(raw.get("credentials") or []),
+        withdrawn_ids=raw.get("withdrawn_ids"),
+        persist_to_ledger=not args.no_ledger,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -128,7 +191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output = pipe.run_degraded_workflow()
         else:
             db_target = args.db_path
-            if db_target is None and args.command in {"demo", "assign", "breaker", "eval"}:
+            if db_target is None and args.command in {"demo", "assign", "breaker", "eval", "batch-eval", "adjudicate"}:
                 with tempfile.TemporaryDirectory(prefix="lab_calib_cli_") as tmp_dir:
                     pipe = CalibrationPipeline(
                         db_path=Path(tmp_dir) / "cli.sqlite3",
@@ -157,6 +220,10 @@ def _dispatch_subcommand(pipeline: CalibrationPipeline, args: argparse.Namespace
         return _run_breaker(pipeline, args)
     if args.command == "eval":
         return _run_eval(pipeline, args)
+    if args.command == "batch-eval":
+        return _run_batch_eval(pipeline, args)
+    if args.command == "adjudicate":
+        return _run_adjudicate(pipeline, args)
     raise ValueError(f"unsupported command: {args.command}")
 
 

@@ -34,6 +34,11 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/registry/transition", "summary": "WAL optimistic-lock experiment transition"},
     {"method": "POST", "path": "/api/v1/ledger/export", "summary": "Atomic fsync+os.replace JSON ledger export"},
     {"method": "POST", "path": "/api/v1/guard/probe", "summary": "Offline SRM calibration, invariance & OOD probe"},
+    {"method": "POST", "path": "/api/v1/uplift/batch", "summary": "Partition-invariant, memory-bounded chunked batch uplift"},
+    {"method": "POST", "path": "/api/v1/breaker/batch", "summary": "Whole-batch retest-rate breaker from integer counters"},
+    {"method": "POST", "path": "/api/v1/registry/conclusion", "summary": "Fenced admission of a batch conclusion (generation check)"},
+    {"method": "POST", "path": "/api/v1/ticket/revalidate", "summary": "Re-validate an in-flight dispatch ticket after rollback/trip"},
+    {"method": "POST", "path": "/api/v1/release/adjudicate", "summary": "Adjudicate release validity after credential withdrawal & reconcile ledger"},
     {"method": "POST", "path": "/api/v1/pipeline/dispatch", "summary": "End-to-end intake dispatch & ledger append"},
 )
 
@@ -141,6 +146,11 @@ class CalibrationRequestHandler(BaseHTTPRequestHandler):
             "/api/v1/registry/transition": self._handle_registry_transition,
             "/api/v1/ledger/export": self._handle_ledger_export,
             "/api/v1/guard/probe": self._handle_guard_probe,
+            "/api/v1/uplift/batch": self._handle_uplift_batch,
+            "/api/v1/breaker/batch": self._handle_breaker_batch,
+            "/api/v1/registry/conclusion": self._handle_registry_conclusion,
+            "/api/v1/ticket/revalidate": self._handle_ticket_revalidate,
+            "/api/v1/release/adjudicate": self._handle_release_adjudicate,
             "/api/v1/pipeline/dispatch": self._handle_pipeline_dispatch,
         }
         handler = handlers.get(path)
@@ -234,6 +244,63 @@ class CalibrationRequestHandler(BaseHTTPRequestHandler):
     def _handle_guard_probe(self, body: dict[str, Any]) -> dict[str, Any]:
         cfg = GuardProbeConfig.from_payload(body)
         return self.pipe.guard_eval.run_probe(cfg).to_dict()
+
+    def _handle_uplift_batch(self, body: dict[str, Any]) -> dict[str, Any]:
+        cohort_name = str(body.get("cohort_name", "BATCH")).strip() or "BATCH"
+        # Accept either a list of chunks, or a flat list (treated as one chunk).
+        t_raw = body.get("treatment_chunks", body.get("treatment_records"))
+        c_raw = body.get("control_chunks", body.get("control_records"))
+        if not isinstance(t_raw, list) or not isinstance(c_raw, list):
+            raise ValueError("treatment_chunks and control_chunks must be lists")
+
+        def _chunks(raw: list[Any]) -> list[list[CohortObservation]]:
+            if not raw:
+                return []
+            if isinstance(raw[0], list):
+                return [[CohortObservation.from_payload(item) for item in chunk] for chunk in raw]
+            return [[CohortObservation.from_payload(item) for item in raw]]
+
+        report = self.pipe.uplift_eval.evaluate_chunks(cohort_name, _chunks(t_raw), _chunks(c_raw))
+        return report.to_dict()
+
+    def _handle_breaker_batch(self, body: dict[str, Any]) -> dict[str, Any]:
+        failed = int(body["failed"])
+        total = int(body["total"])
+        exp_code = str(body.get("exp_code", "EXP_BATCH")).strip() or "EXP_BATCH"
+        candidate_arm = str(body.get("candidate_arm", "candidate")).strip() or "candidate"
+        logits = tuple(float(v) for v in body.get("logits", [3.4, 0.2, -1.1]))
+        features = tuple(float(v) for v in body.get("feature_z_values", []))
+        temperature = float(body.get("temperature", 1.0))
+        return self.pipe.aggregate_batch_breaker(
+            failed=failed,
+            total=total,
+            exp_code=exp_code,
+            candidate_arm=candidate_arm,
+            logits=logits,
+            feature_z_values=features,
+            temperature=temperature,
+        )
+
+    def _handle_registry_conclusion(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self.pipe.admit_batch_conclusion(body)
+
+    def _handle_ticket_revalidate(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self.pipe.revalidate_inflight_ticket(body)
+
+    def _handle_release_adjudicate(self, body: dict[str, Any]) -> dict[str, Any]:
+        releases = body.get("releases")
+        credentials = body.get("credentials")
+        if not isinstance(releases, list) or not isinstance(credentials, list):
+            raise ValueError("releases and credentials must be lists")
+        withdrawn = body.get("withdrawn_ids")
+        if withdrawn is not None and not isinstance(withdrawn, list):
+            raise ValueError("withdrawn_ids must be a list when provided")
+        return self.pipe.adjudicate_releases(
+            releases=[dict(r) for r in releases],
+            credentials=[dict(c) for c in credentials],
+            withdrawn_ids=[str(x) for x in withdrawn] if withdrawn is not None else None,
+            persist_to_ledger=bool(body.get("persist_to_ledger", True)),
+        )
 
     def _handle_pipeline_dispatch(self, body: dict[str, Any]) -> dict[str, Any]:
         order_payload = body.get("order") if isinstance(body.get("order"), dict) else body

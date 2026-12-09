@@ -8,6 +8,7 @@ from lab_calib_ab.retest_breaker_gate.contracts import (
     BreakerVerdict,
 )
 from lab_calib_ab.retest_breaker_gate.service import (
+    RetestBatchAggregator,
     RetestBreakerGate,
     compute_helmholtz_free_energy,
     compute_shifted_logsumexp,
@@ -18,6 +19,7 @@ __all__ = [
     "BreakerPolicyConfig",
     "BreakerSignalInput",
     "BreakerVerdict",
+    "RetestBatchAggregator",
     "RetestBreakerGate",
     "compute_helmholtz_free_energy",
     "compute_shifted_logsumexp",

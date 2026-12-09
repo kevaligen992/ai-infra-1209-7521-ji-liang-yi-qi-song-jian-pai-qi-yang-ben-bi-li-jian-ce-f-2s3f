@@ -22,11 +22,15 @@
   - `retest_breaker_gate`：提供 `±500` 平移稳定 LogSumExp/Softmax、Helmholtz 自由能 + 遥测 Z-范数 OOD 拒判、复检超限自动回切及 `config_hash` 决策缓存。
   - `metro_ab_ledger`：基于 `calib_wal_db` 写入 SHA-256 哈希链凭证，提供 `config_hash` 摘要缓存与临时文件 `flush + os.fsync + os.replace` 原子 JSON 导出。
 - **状态协调与离线探测层**：
-  - `calib_exp_registry`：封装 SQLite WAL `BEGIN IMMEDIATE` 乐观锁状态机，管理实验发版、熔断与回滚；变更后刷新 `config_hash` 并通知 `cert_mutex_matrix`、`retest_breaker_gate`、`metro_ab_ledger` 清除旧缓存。
+  - `calib_exp_registry`：封装 SQLite WAL `BEGIN IMMEDIATE` 乐观锁状态机，管理实验发版、熔断与回滚；变更后刷新 `config_hash` 并通知 `cert_mutex_matrix`、`retest_breaker_gate`、`metro_ab_ledger` 清除旧缓存。另提供**代际栅栏**：每次变更自增 `meta_version`，`DispatchTicket` 记录派单时的代际，`revalidate_ticket` 在代际变化后不再服务旧排期；`admit_conclusion` 仅接纳与当前代际一致的晚到批结论。
+  - `calib_release_adjudicator`：面向多家实验室共用对照与复检凭证撤回场景，裁定哪些放行仍有效、哪些依据丧失须回切基线但不得全停，输出稳定摘要供台账核对。
   - `calib_guard_eval`：整合分流器、仲裁器、SRM 探针、熔断门限与净收益评估器，执行温度敏感度扫描、置换不变性校验与 OOD 拒判基准测试。
 
 ## 3. 容错与降级策略
 
 - **存储路径不可写降级**：当配置的 SQLite 路径父目录被普通文件阻塞或无法创建时，`calib_wal_db` 自动切换至系统临时目录下的隔离兜底库，并在返回元信息中标注 `degraded=True` 与降级原因。
 - **极端数值稳定性**：logits 在温度缩放后先减最大值再指数化；Welford 累加器使用在线增量 `delta` 与非负 `M2`，并在 `sqrt(variance + eps)` 内部加入平滑项。
+- **分批与乱序一致性**：`UpliftAccumulator` 只保留整数计数、Neumaier 补偿浮和与 ECE 分桶计数，因此整批、流式、乱序分片三种路径逐字段等价且峰值内存 `O(ece_bins)`；`RetestBatchAggregator` 用整数 `failed/total` 聚合，分片合并即整批。
+- **晚到结论与在途单栅栏**：实验变更自增代际 `meta_version`；旧代际晚到结论被拒录（`accepted=false`）而不改动新排期；在途派单票据按当前代际重新裁定生效臂，避免回切后仍领旧排期。
+- **凭证撤回下的放行裁定**：共用对照与多条放行共享凭证时，按生存凭证集合裁定；依据全失的放行回切基线但保留接单能力，裁定摘要与台账 `reconcile_release_basis` 可核对。
 - **乐观并发冲突控制**：注册中心写事务采用 `BEGIN IMMEDIATE` 显式校验 `expected_version`，版本号不匹配立即回滚并抛出 `VersionConflictError`（HTTP 接口映射为 `409 Conflict`）。

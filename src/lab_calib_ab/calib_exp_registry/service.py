@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from lab_calib_ab.calib_exp_registry.contracts import (
     ALLOWED_TRANSITION_ACTIONS,
+    ConclusionEnvelope,
+    ConclusionReceipt,
+    DispatchTicket,
     ExperimentRecord,
     RegistrySnapshot,
+    TicketRevalidation,
     TransitionReceipt,
     TransitionRequest,
 )
@@ -227,3 +232,115 @@ class CalibrationExperimentRegistry:
             new_config_hash=new_hash,
             invalidated_modules=evicted,
         )
+
+    # -- epoch fencing for in-flight orders ---------------------------------
+    def issue_ticket(
+        self,
+        order_id: str,
+        exp_code: str,
+        assigned_arm: str,
+        bucket: int | None = None,
+    ) -> DispatchTicket:
+        """Stamp a dispatch ticket with the current registry generation (meta_version)."""
+        snap = self.snapshot()
+        return DispatchTicket(
+            ticket_id=uuid.uuid4().hex,
+            order_id=str(order_id),
+            exp_code=str(exp_code),
+            generation=int(snap.meta_version),
+            config_hash=snap.config_hash,
+            assigned_arm=str(assigned_arm),
+            bucket=bucket,
+        )
+
+    def revalidate_ticket(self, ticket: DispatchTicket) -> TicketRevalidation:
+        """Re-check an in-flight ticket against the *current* generation.
+
+        After a rollback/trip the old route is no longer authoritative: a ticket
+        minted under an earlier generation is stale and is re-aimed at the
+        experiment's current arm (or the baseline if the experiment is no
+        longer ACTIVE) instead of serving the old schedule.
+        """
+        snap = self.snapshot()
+        current_gen = int(snap.meta_version)
+        baseline_arm = self._baseline_arm()
+        if ticket.generation == current_gen:
+            return TicketRevalidation(
+                ticket_id=ticket.ticket_id,
+                order_id=ticket.order_id,
+                still_valid=True,
+                active_arm=ticket.assigned_arm,
+                reason="generation current",
+                submitted_generation=ticket.generation,
+                current_generation=current_gen,
+                current_config_hash=snap.config_hash,
+            )
+
+        match = next((r for r in snap.experiments if r.exp_code == ticket.exp_code), None)
+        if match is None:
+            arm = baseline_arm
+            reason = f"experiment {ticket.exp_code} no longer registered; fall back to baseline"
+        elif match.status != "ACTIVE":
+            arm = baseline_arm
+            reason = f"experiment {ticket.exp_code} status={match.status}; fall back to baseline"
+        else:
+            arm = match.treatment_arm
+            reason = f"stale generation {ticket.generation}->{current_gen}; re-aimed at current rollout arm"
+        return TicketRevalidation(
+            ticket_id=ticket.ticket_id,
+            order_id=ticket.order_id,
+            still_valid=False,
+            active_arm=arm,
+            reason=reason,
+            submitted_generation=ticket.generation,
+            current_generation=current_gen,
+            current_config_hash=snap.config_hash,
+        )
+
+    def _baseline_arm(self) -> str:
+        if self.breaker_gate is not None:
+            return self.breaker_gate.policy.control_baseline_arm
+        return "control_baseline"
+
+    # -- fenced admission of late-arriving batch conclusions ---------------
+    def admit_conclusion(self, envelope: ConclusionEnvelope) -> ConclusionReceipt:
+        """Accept a batch conclusion only if it was computed under the current generation.
+
+        A conclusion produced for an older generation (e.g. a slow batch that
+        lands after a concurrent rollout) must not mutate the new schedule, so
+        it is recorded as rejected rather than applied.
+        """
+        snap = self.snapshot()
+        current_gen = int(snap.meta_version)
+        accepted = envelope.generation == current_gen
+        reason = (
+            "generation current"
+            if accepted
+            else f"stale conclusion generation {envelope.generation} != current {current_gen}"
+        )
+        payload_json = json.dumps(envelope.payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        with self.storage.begin_immediate_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO calib_conclusion_log (
+                    batch_id, generation, config_hash, accepted, reason, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    envelope.batch_id,
+                    int(envelope.generation),
+                    envelope.config_hash or snap.config_hash,
+                    1 if accepted else 0,
+                    reason,
+                    payload_json,
+                    _utc_iso_now(),
+                ),
+            )
+        return ConclusionReceipt(
+            batch_id=envelope.batch_id,
+            accepted=accepted,
+            reason=reason,
+            submitted_generation=envelope.generation,
+            current_generation=current_gen,
+        )
+

@@ -141,3 +141,134 @@ class RegistrySnapshot:
             "meta_version": self.meta_version,
             "experiments": [item.to_dict() for item in self.experiments],
         }
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchTicket:
+    """Epoch-fenced dispatch ticket issued to an in-flight intake order.
+
+    ``generation`` is the registry ``meta_version`` observed when the order was
+    dispatched.  A ticket may only be honoured while that generation is still
+    current; after any later transition (rollback/trip/rollout) the ticket is
+    stale and must be re-validated before its arm is served.
+    """
+
+    ticket_id: str
+    order_id: str
+    exp_code: str
+    generation: int
+    config_hash: str
+    assigned_arm: str
+    bucket: int | None = None
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> "DispatchTicket":
+        if not isinstance(payload, dict):
+            raise ValueError("dispatch ticket must be a JSON object")
+        ticket_id = str(payload.get("ticket_id", "")).strip()
+        order_id = str(payload.get("order_id", "")).strip()
+        if not ticket_id or not order_id:
+            raise ValueError("ticket_id and order_id are required")
+        generation = int(payload["generation"])
+        if generation < 0:
+            raise ValueError("generation must be >= 0")
+        bucket_raw = payload.get("bucket")
+        bucket = int(bucket_raw) if bucket_raw is not None else None
+        return cls(
+            ticket_id=ticket_id,
+            order_id=order_id,
+            exp_code=str(payload.get("exp_code", "")).strip(),
+            generation=generation,
+            config_hash=str(payload.get("config_hash", "")).strip(),
+            assigned_arm=str(payload.get("assigned_arm", "")).strip(),
+            bucket=bucket,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ticket_id": self.ticket_id,
+            "order_id": self.order_id,
+            "exp_code": self.exp_code,
+            "generation": self.generation,
+            "config_hash": self.config_hash,
+            "assigned_arm": self.assigned_arm,
+            "bucket": self.bucket,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TicketRevalidation:
+    """Result of re-checking an in-flight ticket against the current registry generation."""
+
+    ticket_id: str
+    order_id: str
+    still_valid: bool
+    active_arm: str
+    reason: str
+    submitted_generation: int
+    current_generation: int
+    current_config_hash: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ticket_id": self.ticket_id,
+            "order_id": self.order_id,
+            "still_valid": self.still_valid,
+            "active_arm": self.active_arm,
+            "reason": self.reason,
+            "submitted_generation": self.submitted_generation,
+            "current_generation": self.current_generation,
+            "current_config_hash": self.current_config_hash,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ConclusionEnvelope:
+    """Dispatch-batch conclusion tagged with the registry generation it was computed under."""
+
+    batch_id: str
+    exp_code: str
+    generation: int
+    config_hash: str
+    decision: str
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> "ConclusionEnvelope":
+        if not isinstance(payload, dict):
+            raise ValueError("conclusion envelope must be a JSON object")
+        batch_id = str(payload.get("batch_id", "")).strip()
+        if not batch_id:
+            raise ValueError("batch_id is required")
+        generation = int(payload["generation"])
+        if generation < 0:
+            raise ValueError("generation must be >= 0")
+        return cls(
+            batch_id=batch_id,
+            exp_code=str(payload.get("exp_code", "")).strip(),
+            generation=generation,
+            config_hash=str(payload.get("config_hash", "")).strip(),
+            decision=str(payload.get("decision", "")).strip(),
+            payload=dict(payload.get("payload") or {}),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ConclusionReceipt:
+    """Fenced admission verdict for a late-arriving batch conclusion."""
+
+    batch_id: str
+    accepted: bool
+    reason: str
+    submitted_generation: int
+    current_generation: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "batch_id": self.batch_id,
+            "accepted": self.accepted,
+            "reason": self.reason,
+            "submitted_generation": self.submitted_generation,
+            "current_generation": self.current_generation,
+        }
+

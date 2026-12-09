@@ -1,0 +1,14 @@
+{
+  "scenario_name": "SHARED_CONTROL_WITHDRAWAL",
+  "credentials": [
+    {"credential_id": "CRED-SH-214", "lab_id": "LAB-SH", "control_ref": "CNAS-SHARED-02", "status": "WITHDRAWN"},
+    {"credential_id": "CRED-BJ-330", "lab_id": "LAB-BJ", "control_ref": "CNAS-SHARED-02", "status": "ACTIVE"},
+    {"credential_id": "CRED-SZ-417", "lab_id": "LAB-SZ", "control_ref": "CNAS-SOLO-07", "status": "ACTIVE"}
+  ],
+  "releases": [
+    {"release_id": "REL-SH-9001", "order_id": "ORD-2026-9001", "lab_id": "LAB-SH", "control_ref": "CNAS-SHARED-02", "granted_arm": "ranker_iso_therm_v2", "credential_ids": ["CRED-SH-214"]},
+    {"release_id": "REL-BJ-9002", "order_id": "ORD-2026-9002", "lab_id": "LAB-BJ", "control_ref": "CNAS-SHARED-02", "granted_arm": "ranker_iso_therm_v2", "credential_ids": ["CRED-SH-214", "CRED-BJ-330"]},
+    {"release_id": "REL-SZ-9003", "order_id": "ORD-2026-9003", "lab_id": "LAB-SZ", "control_ref": "CNAS-SOLO-07", "granted_arm": "cnas_scope_boost_v1", "credential_ids": ["CRED-SZ-417"]}
+  ],
+  "withdrawn_ids": ["CRED-SH-214"]
+}

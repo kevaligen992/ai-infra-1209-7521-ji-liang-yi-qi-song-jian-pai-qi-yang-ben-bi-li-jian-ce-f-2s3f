@@ -10,9 +10,16 @@ from typing import Any
 
 from lab_calib_ab.calib_exp_registry import (
     CalibrationExperimentRegistry,
+    ConclusionEnvelope,
+    DispatchTicket,
     TransitionRequest,
 )
 from lab_calib_ab.calib_guard_eval import CalibrationGuardEvaluator, GuardProbeConfig
+from lab_calib_ab.calib_release_adjudicator import (
+    ReleaseAdjudicator,
+    ReleaseRecord,
+    RetestCredential,
+)
 from lab_calib_ab.calib_srm_probe import CalibrationSrmProbe
 from lab_calib_ab.calib_wal_db import LabWalStorage
 from lab_calib_ab.cert_mutex_matrix import CertMutexMatrixArbitrator
@@ -108,6 +115,9 @@ class CalibrationPipeline:
             breaker_gate=self.breaker,
             uplift_eval=self.uplift_eval,
         )
+        self.release_adjudicator = ReleaseAdjudicator(
+            baseline_arm=str(self.policy.get("control_baseline_arm", "control_baseline"))
+        )
 
     def dispatch_order(
         self,
@@ -171,16 +181,120 @@ class CalibrationPipeline:
                 )
                 trip_receipt = receipt.to_dict()
 
+        # Stamp the ticket with the generation observed at dispatch time so a
+        # later rollback/trip can fence this in-flight order.
+        target_layer = primary_verdict.winner.layer_id if primary_verdict else None
+        ticket_bucket = routing.bucket_by_layer.get(target_layer) if target_layer else None
+        ticket = self.registry.issue_ticket(
+            order_id=order.order_id,
+            exp_code=target_exp,
+            assigned_arm=breaker_res.active_arm,
+            bucket=ticket_bucket,
+        )
+
         return {
             "order_id": order.order_id,
             "config_hash": snap.config_hash,
+            "generation": snap.meta_version,
             "active_arm": breaker_res.active_arm,
             "routing": routing.to_dict(),
             "arbitration": arbitration.to_dict(),
             "breaker": breaker_res.to_dict(),
             "ledger_entry": ledger_rec.to_dict(),
+            "dispatch_ticket": ticket.to_dict(),
             "registry_trip_receipt": trip_receipt,
         }
+
+    def evaluate_batches(
+        self,
+        cohort_name: str,
+        treatment_chunks: Any,
+        control_chunks: Any,
+    ) -> dict[str, Any]:
+        """Partition-invariant, memory-bounded batch evaluation over chunked iterables.
+
+        Chunks may be in any order or split arbitrarily; the resulting report is
+        identical to evaluating the concatenated cohorts as one batch.
+        """
+        report = self.uplift_eval.evaluate_chunks(cohort_name, treatment_chunks, control_chunks)
+        return report.to_dict()
+
+    def aggregate_batch_breaker(
+        self,
+        failed: int,
+        total: int,
+        exp_code: str,
+        candidate_arm: str,
+        logits: tuple[float, ...],
+        feature_z_values: tuple[float, ...] = (),
+        temperature: float = 1.0,
+    ) -> dict[str, Any]:
+        """Run the breaker on a whole-batch retest rate derived from integer counters."""
+        failed = int(failed)
+        total = int(total)
+        if total < 0 or failed < 0 or failed > total:
+            raise ValueError("failed must satisfy 0 <= failed <= total")
+        rate = 0.0 if total <= 0 else failed / total
+        sig = BreakerSignalInput(
+            exp_code=exp_code,
+            candidate_arm=candidate_arm,
+            observed_retest_rate=rate,
+            logits=logits,
+            feature_z_values=feature_z_values,
+            temperature=temperature,
+        )
+        return self.breaker.evaluate(sig).to_dict()
+
+    def admit_batch_conclusion(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Fence a late-arriving batch conclusion against the current generation."""
+        envelope = ConclusionEnvelope.from_payload(payload)
+        return self.registry.admit_conclusion(envelope).to_dict()
+
+    def revalidate_inflight_ticket(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Re-check an in-flight dispatch ticket after a possible rollback/trip."""
+        ticket = DispatchTicket.from_payload(payload)
+        return self.registry.revalidate_ticket(ticket).to_dict()
+
+    def adjudicate_releases(
+        self,
+        releases: list[dict[str, Any]],
+        credentials: list[dict[str, Any]],
+        withdrawn_ids: list[str] | None = None,
+        persist_to_ledger: bool = True,
+    ) -> dict[str, Any]:
+        """Adjudicate releases against withdrawn credentials and (optionally) ledger them."""
+        parsed_releases = [ReleaseRecord.from_payload(r) for r in releases]
+        parsed_credentials = [RetestCredential.from_payload(c) for c in credentials]
+        report = self.release_adjudicator.adjudicate(
+            parsed_releases,
+            parsed_credentials,
+            withdrawn_ids=withdrawn_ids,
+        )
+        cited_by_release = {r.release_id: tuple(r.credential_ids) for r in parsed_releases}
+        snap = self.registry.snapshot()
+        if persist_to_ledger:
+            for adj in report.adjudications:
+                self.ledger.append_event(
+                    event_type="RELEASE",
+                    order_id=adj.order_id,
+                    exp_code=adj.release_id,
+                    assigned_arm=adj.effective_arm,
+                    config_hash=snap.config_hash,
+                    payload={
+                        "release_id": adj.release_id,
+                        "valid": adj.valid,
+                        "credential_ids": list(cited_by_release.get(adj.release_id, ())),
+                        "surviving_credential_ids": list(adj.surviving_credential_ids),
+                        "withdrawn_credential_ids": list(adj.withdrawn_credential_ids),
+                        "release_reason": adj.reason,
+                    },
+                )
+        result = report.to_dict()
+        result["ledger_reconciliation"] = self.ledger.reconcile_release_basis(
+            withdrawn_credential_ids=set(report.withdrawn_credential_ids),
+            invalid_release_ids={a.release_id for a in report.adjudications if not a.valid},
+        ).to_dict()
+        return result
 
     def run_demo_workflow(self) -> dict[str, Any]:
         """Execute end-to-end sample workflow using bundled dirty intake & telemetry feeds."""

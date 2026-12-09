@@ -14,8 +14,11 @@
 4. `retest_breaker_gate`：在复检退单率越界或遭遇 OOD 仪器风险样本时自动熔断并回切至 `control_baseline`；内置 `±500` 平移稳定 LogSumExp/Softmax、Helmholtz 自由能与 Z-范数双门限拒判，以及 `config_hash` 熔断决策缓存。
 5. `metro_uplift_eval`：评估试验策略与对照基线的排期履约提升、Welch Z 统计量、ECE/Brier 校准误差及复检护栏，安全隔离 `EMPTY_COHORT` 与 `ALL_NEGATIVE_BUCKET`。
 6. `calib_exp_registry`：基于 SQLite WAL `BEGIN IMMEDIATE` 与 `expected_version` 乐观锁管理实验发版、熔断与回滚；状态变更后刷新 `config_hash` 并同步失效下游三个缓存模块。
-7. `metro_ab_ledger`：持久化 SHA-256 哈希链分流与熔断凭证流水，支持链条完整性校验、`config_hash` 摘要缓存与临时文件 `flush + os.fsync + os.replace` 原子 JSON 导出。
+7. `metro_ab_ledger`：持久化 SHA-256 哈希链分流与熔断凭证流水，支持链条完整性校验、`config_hash` 摘要缓存、临时文件 `flush + os.fsync + os.replace` 原子 JSON 导出，以及 `reconcile_release_basis` 放行依据核对。
 8. `calib_guard_eval`：离线开展温度敏感度扫描、SRM 分桶均匀性校准、候选顺序置换不变性验证与 OOD 拒判探针评估。
+9. `calib_release_adjudicator`：裁定复检凭证撤回后哪些放行仍有效、哪些依据丧失须回切基线但不得全停，输出版本稳定摘要供台账核对。
+
+批量评估默认采用单趟有界内存累加器（`UpliftAccumulator` / `RetestBatchAggregator`）：同一批记录拆成任意乱序分片，收益、放行与熔断结论均与整批逐字段一致；百万条样本峰值内存为 `O(ece_bins)`（远低于 128 MiB）。注册表以代际 `meta_version` 对在途派单票据与晚到批结论做栅栏，避免并发升版时旧批结论改变新排期。
 
 ## 快速运行
 
@@ -33,6 +36,8 @@ PYTHONPATH=src python3 -m lab_calib_ab.cli degraded
 PYTHONPATH=src python3 -m lab_calib_ab.cli assign --order-id ORD-901 --scope "热工校准 0.1级" --clerk CLK-12
 PYTHONPATH=src python3 -m lab_calib_ab.cli breaker --retest-rate 0.14 --logits "2.5,-0.5,-1.2"
 PYTHONPATH=src python3 -m lab_calib_ab.cli eval --scenario-file sample_data/calib_eval_cohorts.json
+PYTHONPATH=src python3 -m lab_calib_ab.cli batch-eval --treatment-jsonl sample_data/batch_treatment.jsonl --control-jsonl sample_data/batch_control.jsonl --chunk-size 200
+PYTHONPATH=src python3 -m lab_calib_ab.cli adjudicate --scenario-file sample_data/release_withdrawal_scenario.json
 ```
 
 ### 启动 HTTP JSON 服务

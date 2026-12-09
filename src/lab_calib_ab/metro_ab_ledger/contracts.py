@@ -123,3 +123,29 @@ class LedgerExportReceipt:
             "bytes_written": self.bytes_written,
             "head_digest": self.head_digest,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseReconciliationReport:
+    """Cross-check that every ledger release cites a still-valid credential basis."""
+
+    total_release_entries: int
+    intact_entries: int
+    orphaned_release_ids: tuple[str, ...]
+    orphaned_order_ids: tuple[str, ...]
+    chain_intact: bool
+
+    @property
+    def reconciled(self) -> bool:
+        return self.chain_intact and len(self.orphaned_release_ids) == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_release_entries": self.total_release_entries,
+            "intact_entries": self.intact_entries,
+            "orphaned_release_ids": list(self.orphaned_release_ids),
+            "orphaned_order_ids": list(self.orphaned_order_ids),
+            "chain_intact": self.chain_intact,
+            "reconciled": self.reconciled,
+        }
+

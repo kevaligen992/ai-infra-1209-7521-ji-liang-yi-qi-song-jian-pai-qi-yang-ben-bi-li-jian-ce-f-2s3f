@@ -6,10 +6,18 @@ from lab_calib_ab.metro_uplift_eval.contracts import (
     CohortObservation,
     UpliftReport,
 )
-from lab_calib_ab.metro_uplift_eval.service import MetrologyUpliftEvaluator
+from lab_calib_ab.metro_uplift_eval.service import (
+    CONTROL,
+    TREATMENT,
+    MetrologyUpliftEvaluator,
+    UpliftAccumulator,
+)
 
 __all__ = [
+    "CONTROL",
     "CohortObservation",
     "MetrologyUpliftEvaluator",
+    "TREATMENT",
+    "UpliftAccumulator",
     "UpliftReport",
 ]

@@ -105,6 +105,17 @@ class LabWalStorage:
         reason_text TEXT NOT NULL,
         created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS calib_conclusion_log (
+        conclusion_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        config_hash TEXT NOT NULL,
+        accepted INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
     """
 
     def __init__(self, db_path: str | Path | None = None) -> None:

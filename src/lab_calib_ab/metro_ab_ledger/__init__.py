@@ -8,6 +8,7 @@ from lab_calib_ab.metro_ab_ledger.contracts import (
     LedgerExportReceipt,
     LedgerRecord,
     LedgerSummary,
+    ReleaseReconciliationReport,
     compute_chain_digest,
 )
 from lab_calib_ab.metro_ab_ledger.service import MetrologyAbLedger
@@ -19,5 +20,6 @@ __all__ = [
     "LedgerRecord",
     "LedgerSummary",
     "MetrologyAbLedger",
+    "ReleaseReconciliationReport",
     "compute_chain_digest",
 ]
